@@ -9,9 +9,9 @@ BINANCE_API_SECRET=os.getenv("BINANCE_API_SECRET","").strip(); BINANCE_SECRET=BI
 PORT=int(os.getenv("PORT","10000")); BINANCE_PROXY=os.getenv("BINANCE_PROXY","").strip()
 PAPER_LIMIT=10; WAT=timezone(timedelta(hours=1))
 app=Flask(__name__); DATA_DIR="/data" if os.path.exists("/data") else "/tmp"
-ACTIVE_FILE=f"{DATA_DIR}/active_v993.json"; DAILY_FILE=f"{DATA_DIR}/daily_v993.json"; CHAT_FILE=f"{DATA_DIR}/chat.json"
-PENDING_FILE=f"{DATA_DIR}/pending_v993.json"; ALERT_FILE=f"{DATA_DIR}/last_alert_v993.json"; PAPER_FILE=f"{DATA_DIR}/paper_v993.json"
-CACHE={}; LOCK=threading.Lock(); CACHE_LOCK=threading.Lock(); SCAN_LOCK=threading.Lock(); HEADERS={"User-Agent":"SKELLY-V99.3"}
+ACTIVE_FILE=f"{DATA_DIR}/active_v994.json"; DAILY_FILE=f"{DATA_DIR}/daily_v994.json"; CHAT_FILE=f"{DATA_DIR}/chat.json"
+PENDING_FILE=f"{DATA_DIR}/pending_v994.json"; ALERT_FILE=f"{DATA_DIR}/last_alert_v994.json"; PAPER_FILE=f"{DATA_DIR}/paper_v994.json"
+CACHE={}; LOCK=threading.Lock(); CACHE_LOCK=threading.Lock(); SCAN_LOCK=threading.Lock(); HEADERS={"User-Agent":"SKELLY-V99.4"}
 PROXIES={"http":BINANCE_PROXY,"https":BINANCE_PROXY} if BINANCE_PROXY else None; EXCHANGE_CACHE={"time":0,"data":None}
 BTC_CACHE={"time":0,"trend":"NEUTRAL"}
 SYMBOL_FIX={"PEPEUSDT":"1000PEPEUSDT","FLOKIUSDT":"1000FLOKIUSDT","BONKUSDT":"1000BONKUSDT","SHIBUSDT":"1000SHIBUSDT","RATSUSDT":"1000RATSUSDT","SATSUSDT":"1000SATSUSDT","LUNCUSDT":"1000LUNCUSDT","XECUSDT":"1000XECUSDT"}
@@ -114,11 +114,13 @@ def set_pending(d): save_json(PENDING_FILE,d)
 def clear_pending(): save_json(PENDING_FILE,{})
 def save_chat(c): save_json(CHAT_FILE,{"id":c})
 def get_chat(): return load_json(CHAT_FILE,{}).get("id")
-def get_paper(): return load_json(PAPER_FILE,{"count":0,"wins":0,"losses":0,"open":None})
+def get_paper():
+    p=load_json(PAPER_FILE,{"count":0,"wins":0,"losses":0,"open":None,"next_id":1})
+    p.setdefault("next_id",1); return p
 @app.get("/")
-def home(): return "V99.3 LIVE",200
+def home(): return "V99.4 LIVE",200
 @app.get("/health")
-def health(): return "OK V99.3",200
+def health(): return "OK V99.4",200
 def fmt(v):
     v=float(v); return f"{v:.5f}" if v>=1 else f"{v:.6f}" if v>=0.01 else f"{v:.8f}".rstrip('0').rstrip('.')
 def get_klines(sym,interval="15m"):
@@ -259,18 +261,26 @@ def kb(active=None):
         return InlineKeyboardMarkup([[InlineKeyboardButton(f'🟢 {active["dir"]} {active["real_symbol"]}',callback_data="MON")],[InlineKeyboardButton('👀 MONITOR',callback_data="MON"),InlineKeyboardButton('❌ Close Real',callback_data="CLS")]])
     pend=get_pending(); btns=[]
     if pend: btns.append([InlineKeyboardButton(f'⏳ PENDING {pend["real_symbol"]} {pend["dir"]}',callback_data="SHOW_PENDING")])
-    btns.append([InlineKeyboardButton('⚡ SCAN 40 V99.3 🔥',callback_data="SCAN")])
+    btns.append([InlineKeyboardButton('⚡ SCAN 40 V99.4 🔥',callback_data="SCAN")])
     btns.append([InlineKeyboardButton(f'📊 {daily["wins"]}W/{daily["losses"]}L',callback_data="DAILY"),InlineKeyboardButton('🔄 RESET',callback_data="RESET")])
     return InlineKeyboardMarkup(btns)
 async def setup_menu(a):
-    try: await a.bot.set_my_commands([BotCommand("start","🚀 V99.3"),BotCommand("scan","⚡ SCAN"),BotCommand("monitor","👀 MONITOR"),BotCommand("daily","📊 DAILY"),BotCommand("reset","🔄 RESET")])
+    try: await a.bot.set_my_commands([BotCommand("start","🚀 V99.4"),BotCommand("scan","⚡ SCAN"),BotCommand("monitor","👀 MONITOR"),BotCommand("daily","📊 DAILY"),BotCommand("reset","🔄 RESET")])
     except: pass
 def send_msg(cid,text,markup=None):
     try:
         p={"chat_id":cid,"text":text}
         if markup: p["reply_markup"]=markup.to_dict()
-        requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",json=p,timeout=10,proxies=PROXIES)
+        # Telegram must NOT use Binance proxy: this was the stuck-scan bug
+        requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",json=p,timeout=10,proxies={"http":None,"https":None})
     except Exception as e: print("SEND_MSG",e)
+def r_value(o,price):
+    risk=abs(o["entry"]-o["sl"])
+    if not risk: return 0
+    return (price-o["entry"])/risk if o["dir"]=="BUY" else (o["entry"]-price)/risk
+def r_bar(r):
+    pos=max(0,min(10,int((r+1)/2.2*10)))
+    return "🔴"+"━"*pos+"●"+"━"*(10-pos)+"🟢"
 def scan_market():
     syms=get_real_alt_futures(); reasons={}
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex: res=list(ex.map(analyze,syms))
@@ -284,16 +294,23 @@ def send_signal(cid,best,bal=0,auto=False):
     if paper.get("open") or paper["count"]>=PAPER_LIMIT: return False
     key=f"{best['symbol']}_{best['dir']}_{best['candle_t']}"
     if load_json(ALERT_FILE,{}).get("key")==key: return False
+    best["signal_id"]=f"S{paper.get('next_id',1):03d}"; best["r_alerts"]=[]
+    paper["next_id"]=paper.get("next_id",1)+1
     save_json(ALERT_FILE,{"key":key}); set_pending(best); paper["open"]=best; save_json(PAPER_FILE,paper)
     mk=InlineKeyboardMarkup([[InlineKeyboardButton(f'✅ YES 3x {best["real_symbol"]}',callback_data=f'YES_{best["symbol"]}_{best["dir"]}'),InlineKeyboardButton('😑💤 NO SKIP',callback_data='NO')]])
     for_txt="\n".join("✅ "+x for x in best.get("checks_for",[]))
     against_txt="\n".join("⚠️ "+x for x in best.get("checks_against",[])) or "⚠️ None"
-    send_msg(cid,f"{'🤖 AUTO! ' if auto else ''}💎 V99.3 PAPER {paper['count']+1}/{PAPER_LIMIT}\n📋 Checklist: {len(best.get('checks_for',[]))} for, {len(best.get('checks_against',[]))} against, score {best.get('checklist',0):+d}\n\n💱 {best['real_symbol']} {best['dir']} VOL x{best['vol']:.1f}\n🕐 Session: {best['session']}\n🎯 Entry {fmt(best['entry'])}\n🛡️ SL {best['sl_pct']*100:.2f}% {fmt(best['sl'])} = -1R\n💰 TP1 {fmt(best['tp1'])} = +1.2R\n💰 TP2 {fmt(best['tp2'])} = +2R\n💰 TP3 {fmt(best['tp3'])} = +3R\n\nFOR:\n{for_txt}\n\nAGAINST:\n{against_txt}\n\n15M {best['chart15']} RSI {best['rsi15']:.0f}\n4H {best['chart4h']} RSI {best['rsi4h']:.0f}\nADX {best['adx']:.0f}\n\nPaper test first, no rush real money.",mk); return True
+    send_msg(cid,f"{'🤖 AUTO! ' if auto else ''}💎 #{best['signal_id']} V99.4 PAPER {paper['count']+1}/{PAPER_LIMIT}\n📋 Checklist: {len(best.get('checks_for',[]))} for, {len(best.get('checks_against',[]))} against, score {best.get('checklist',0):+d}\n\n💱 {best['real_symbol']} {best['dir']} VOL x{best['vol']:.1f}\n🕐 Session: {best['session']}\n🎯 Entry {fmt(best['entry'])}\n🛡️ SL {best['sl_pct']*100:.2f}% {fmt(best['sl'])} = -1R\n💰 TP1 {fmt(best['tp1'])} = +1.2R\n💰 TP2 {fmt(best['tp2'])} = +2R\n💰 TP3 {fmt(best['tp3'])} = +3R\n\nFOR:\n{for_txt}\n\nAGAINST:\n{against_txt}\n\n15M {best['chart15']} RSI {best['rsi15']:.0f}\n4H {best['chart4h']} RSI {best['rsi4h']:.0f}\nADX {best['adx']:.0f}\n\nPaper test first, no rush real money.",mk); return True
 def check_paper(cid):
     paper=get_paper(); o=paper.get("open")
     if not o: return
     price=get_price(o["symbol"])
     if not price: return
+    r=r_value(o,price)
+    for level in [0.5,1.0,1.5,2.0]:
+        if r>=level and level not in o.get("r_alerts",[]):
+            o.setdefault("r_alerts",[]).append(level); paper["open"]=o; save_json(PAPER_FILE,paper)
+            send_msg(cid,f"📈 #{o.get('signal_id','S???')} {o['real_symbol']} {o['dir']} Live {r:+.2f}R\n{r_bar(r)}\nEntry {fmt(o['entry'])} Now {fmt(price)} TP1 {fmt(o['tp1'])} SL {fmt(o['sl'])}")
     hit=None
     if o["dir"]=="BUY" and price>=o["tp1"]: hit="TP1 ✅"
     if o["dir"]=="BUY" and price<=o["sl"]: hit="SL ❌"
@@ -301,7 +318,7 @@ def check_paper(cid):
     if o["dir"]=="SELL" and price>=o["sl"]: hit="SL ❌"
     if hit:
         paper["count"]+=1; paper["wins"]+=1 if "TP" in hit else 0; paper["losses"]+=1 if "SL" in hit else 0; paper["open"]=None; save_json(PAPER_FILE,paper); clear_pending()
-        send_msg(cid,f"📝 PAPER {paper['count']}/{PAPER_LIMIT} DONE: {o['real_symbol']} {o['dir']} {hit}\nEntry {fmt(o['entry'])} Price {fmt(price)}\nRecord: {paper['wins']}W/{paper['losses']}L\n{'🏁 Paper test complete, tell boss make we decide real money.' if paper['count']>=PAPER_LIMIT else 'Auto monitor dey find next one.'}")
+        send_msg(cid,f"📝 #{o.get('signal_id','S???')} PAPER {paper['count']}/{PAPER_LIMIT} DONE: {o['real_symbol']} {o['dir']} {hit} {r:+.2f}R\n{r_bar(r)}\nEntry {fmt(o['entry'])} Price {fmt(price)}\nRecord: {paper['wins']}W/{paper['losses']}L\n{'🏁 Paper test complete, tell boss make we decide real money.' if paper['count']>=PAPER_LIMIT else 'Auto monitor dey find next one.'}")
 def bg_scan(cid):
     if not SCAN_LOCK.acquire(blocking=False):
         send_msg(cid,"⏳ Scan already dey run, wait small."); return
@@ -309,7 +326,7 @@ def bg_scan(cid):
         send_msg(cid,"⚡ Scan started, dey check session...")
         ok,session=session_gate(); paper=get_paper()
         if paper["count"]>=PAPER_LIMIT: send_msg(cid,f"🏁 Paper {PAPER_LIMIT}/{PAPER_LIMIT} complete: {paper['wins']}W/{paper['losses']}L."); return
-        if paper.get("open"): send_msg(cid,f"⏳ Paper trade still open: {paper['open']['real_symbol']} {paper['open']['dir']}"); return
+        if paper.get("open"): send_msg(cid,f"⏳ Paper trade still open: #{paper['open'].get('signal_id','S???')} {paper['open']['real_symbol']} {paper['open']['dir']}"); return
         if not ok: send_msg(cid,f"🕐 No signal now: {session}\nBot dey wait correct session."); return
         send_msg(cid,f"⚡ Scanning 40 coins...\nSession {session} | 1D+4H+1H+BTC must agree\nEMA<=0.85ATR RSI pullback ADX<=45 Checklist>=+4")
         syms,raws,reasons=scan_market()
@@ -338,14 +355,14 @@ def auto_monitor():
         time.sleep(60)
 async def start(u,c):
     save_chat(u.message.chat.id); p=get_paper(); ok,session=session_gate()
-    await u.message.reply_text(f"🧠 SKELLY V99.3 CHECKLIST 👑\n📝 Paper {p['count']}/{PAPER_LIMIT} {p['wins']}W/{p['losses']}L\n🕐 {session} {'✅' if ok else '⏳ wait'}\n✅ 1D+4H+1H+15M+BTC agree\n✅ EMA<=0.85ATR, RSI pullback, ADX<=45\n📋 Checklist for/against\nPress SCAN ⚡",reply_markup=kb(get_active()))
+    await u.message.reply_text(f"🧠 SKELLY V99.4 CHECKLIST + LIVE R 👑\n📝 Paper {p['count']}/{PAPER_LIMIT} {p['wins']}W/{p['losses']}L\n🕐 {session} {'✅' if ok else '⏳ wait'}\n✅ 1D+4H+1H+15M+BTC agree\n✅ EMA<=0.85ATR, RSI pullback, ADX<=45\n📋 Checklist + Signal ID + Live R bar\nPress SCAN ⚡",reply_markup=kb(get_active()))
 async def scan_cmd(u,c):
     save_chat(u.message.chat.id); threading.Thread(target=bg_scan,args=(u.message.chat.id,),daemon=True).start(); await u.message.reply_text("⚡ Scanning...")
 async def daily_cmd(u,c):
     d=get_daily(); p=get_paper()
     await u.message.reply_text(f"📊 Real {d['wins']}W/{d['losses']}L | Paper {p['count']}/{PAPER_LIMIT} {p['wins']}W/{p['losses']}L",reply_markup=kb(get_active()))
 async def reset_cmd(u,c):
-    save_json(DAILY_FILE,{"date":str(date.today()),"wins":0,"losses":0,"trades":0,"pnl":0.0}); save_json(PAPER_FILE,{"count":0,"wins":0,"losses":0,"open":None}); clear_active(); clear_pending()
+    save_json(DAILY_FILE,{"date":str(date.today()),"wins":0,"losses":0,"trades":0,"pnl":0.0}); save_json(PAPER_FILE,{"count":0,"wins":0,"losses":0,"open":None,"next_id":1}); clear_active(); clear_pending()
     await u.message.reply_text(f"🔄 RESET! Paper back to 0/{PAPER_LIMIT}",reply_markup=kb())
 async def monitor_cmd(u,c):
     p=get_paper(); o=p.get("open"); act=get_active()
@@ -353,8 +370,8 @@ async def monitor_cmd(u,c):
         price=get_price(act["symbol"]) or act["entry"]; pnl=(price-act["entry"])/act["entry"]*100 if act["dir"]=="BUY" else (act["entry"]-price)/act["entry"]*100
         await u.message.reply_text(f"👀 REAL {act['real_symbol']} {act['dir']} {pnl:.2f}%",reply_markup=kb(act))
     elif o:
-        price=get_price(o["symbol"]) or o["entry"]; pnl=(price-o["entry"])/o["entry"]*100 if o["dir"]=="BUY" else (o["entry"]-price)/o["entry"]*100
-        await u.message.reply_text(f"📝 PAPER {o['real_symbol']} {o['dir']} {pnl:.2f}%\nEntry {fmt(o['entry'])} Now {fmt(price)} TP1 {fmt(o['tp1'])} SL {fmt(o['sl'])}",reply_markup=kb())
+        price=get_price(o["symbol"]) or o["entry"]; pnl=(price-o["entry"])/o["entry"]*100 if o["dir"]=="BUY" else (o["entry"]-price)/o["entry"]*100; r=r_value(o,price)
+        await u.message.reply_text(f"📝 #{o.get('signal_id','S???')} PAPER {o['real_symbol']} {o['dir']} {pnl:.2f}%\nLive {r:+.2f}R\n{r_bar(r)}\nEntry {fmt(o['entry'])} Now {fmt(price)} TP1 {fmt(o['tp1'])} SL {fmt(o['sl'])}",reply_markup=kb())
     else:
         ok,session=session_gate()
         await u.message.reply_text(f"🤖 Auto dey watch, no paper trade open.\n🕐 {session}",reply_markup=kb())
@@ -367,7 +384,7 @@ async def btn_handler(u,c):
     if data=="MON": await monitor_cmd(q,c); return
     if data=="SHOW_PENDING":
         p=get_pending()
-        await q.message.reply_text(f"⏳ {p['real_symbol']} {p['dir']} Entry {fmt(p['entry'])} TP1 {fmt(p['tp1'])} SL {fmt(p['sl'])}" if p else "No pending"); return
+        await q.message.reply_text(f"⏳ #{p.get('signal_id','S???')} {p['real_symbol']} {p['dir']} Entry {fmt(p['entry'])} TP1 {fmt(p['tp1'])} SL {fmt(p['sl'])}" if p else "No pending"); return
     if data=="CLS":
         act=get_active()
         if act.get("status")=="OPEN": await q.message.reply_text(str(close_real_position(act["real_symbol"]))[:300])
@@ -388,6 +405,6 @@ def run_flask(): app.run(host="0.0.0.0",port=PORT)
 def run_bot():
     a=ApplicationBuilder().token(BOT_TOKEN).post_init(setup_menu).build()
     for cmd,fn in [("start",start),("scan",scan_cmd),("monitor",monitor_cmd),("daily",daily_cmd),("reset",reset_cmd)]: a.add_handler(CommandHandler(cmd,fn))
-    a.add_handler(CallbackQueryHandler(btn_handler)); print("V99.3 LIVE"); a.run_polling(drop_pending_updates=True)
+    a.add_handler(CallbackQueryHandler(btn_handler)); print("V99.4 LIVE"); a.run_polling(drop_pending_updates=True)
 if __name__=="__main__":
     threading.Thread(target=run_flask,daemon=True).start(); threading.Thread(target=auto_monitor,daemon=True).start(); run_bot()
